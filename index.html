@@ -385,31 +385,18 @@
         let globalClass = 'ALL';
         let absensiState = { date: TODAY_ISO, kelas: CLASSES[0], subject: SUBJECTS[0] };
         let nilaiState = { kelas: CLASSES[0], subject: SUBJECTS[0] };
-        let remedialState = { kelas: CLASSES[0], subject: 'ALL' };
-        let analisisState = { studentId: 'S01', subject: SUBJECTS[0], kelas: CLASSES[0] };
-        let rekapState = { kelas: 'ALL', subject: SUBJECTS[0], type: 'gabungan', viewMode: 'rinci', month: '' };
+        let remedialState = { kelas: 'ALL', subject: 'ALL' };
+        let analisisState = { studentId: '', subject: SUBJECTS[0], kelas: CLASSES[0] };
+        let rekapState = { kelas: 'ALL', subject: SUBJECTS[0], month: '', type: 'gabungan', viewMode: 'ringkas' };
         let kelolaState = { subTab: 'kelas', filterKelas: 'ALL' };
         let charts = {};
-
-        function syncDynamicDropdowns() {
-            const subjSelect = document.getElementById('global-subject');
-            if (subjSelect) {
-                subjSelect.innerHTML = `<option value="ALL">Semua Mapel</option>` +
-                    SUBJECTS.map(m => `<option value="${m}" ${globalSubject === m ? 'selected' : ''}>${m}</option>`).join('');
-            }
-            const classSelect = document.getElementById('global-class');
-            if (classSelect) {
-                classSelect.innerHTML = `<option value="ALL">Semua Kelas</option>` +
-                    CLASSES.map(k => `<option value="${k}" ${globalClass === k ? 'selected' : ''}>${k}</option>`).join('');
-            }
-        }
 
         function loadUsers() {
             try {
                 const raw = localStorage.getItem(USERS_KEY);
                 if (raw) {
-                    const list = JSON.parse(raw);
-                    if (Array.isArray(list) && list.length > 0) return list;
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
                 }
             } catch (e) { console.error(e); }
             const defaultUsers = [
@@ -426,7 +413,9 @@
         }
 
         function saveUsers(users) {
-            localStorage.setItem(USERS_KEY, JSON.stringify(users));
+            try {
+                localStorage.setItem(USERS_KEY, JSON.stringify(users));
+            } catch (e) { console.error(e); }
         }
 
         function getActiveStorageKey() {
@@ -438,30 +427,79 @@
             const regForm = document.getElementById('auth-form-register');
             const loginBtn = document.getElementById('auth-tab-login');
             const regBtn = document.getElementById('auth-tab-register');
-            document.getElementById('auth-error-login').classList.add('hidden');
-            document.getElementById('auth-error-register').classList.add('hidden');
+            if (!loginForm || !regForm || !loginBtn || !regBtn) return;
 
-            if (tab === 'login') {
-                loginForm.classList.remove('hidden');
-                regForm.classList.add('hidden');
-                loginBtn.className = 'py-2 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-xs transition';
-                regBtn.className = 'py-2 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-800 transition';
-            } else {
+            if (tab === 'register') {
                 loginForm.classList.add('hidden');
                 regForm.classList.remove('hidden');
                 regBtn.className = 'py-2 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-xs transition';
                 loginBtn.className = 'py-2 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-800 transition';
+            } else {
+                regForm.classList.add('hidden');
+                loginForm.classList.remove('hidden');
+                loginBtn.className = 'py-2 rounded-lg text-xs font-bold bg-white text-slate-900 shadow-xs transition';
+                regBtn.className = 'py-2 rounded-lg text-xs font-semibold text-slate-500 hover:text-slate-800 transition';
+            }
+            const errL = document.getElementById('auth-error-login');
+            const errR = document.getElementById('auth-error-register');
+            if (errL) errL.classList.add('hidden');
+            if (errR) errR.classList.add('hidden');
+        }
+
+        function syncDynamicDropdowns() {
+            const subjSel = document.getElementById('global-subject');
+            const classSel = document.getElementById('global-class');
+            if (subjSel) {
+                subjSel.innerHTML = `<option value="ALL">Semua Mapel</option>` +
+                    SUBJECTS.map(m => `<option value="${m}" ${globalSubject === m ? 'selected' : ''}>${m}</option>`).join('');
+            }
+            if (classSel) {
+                classSel.innerHTML = `<option value="ALL">Semua Kelas</option>` +
+                    CLASSES.map(k => `<option value="${k}" ${globalClass === k ? 'selected' : ''}>${k}</option>`).join('');
             }
         }
 
-        function handleLogin(e) {
+        async function handleLogin(e) {
             e.preventDefault();
             const fd = new FormData(e.target);
             const username = (fd.get('username') || '').trim().toLowerCase();
             const password = fd.get('password') || '';
+            const encodedPass = btoa(password);
             const users = loadUsers();
-            const found = users.find(u => u.username.toLowerCase() === username && u.password === btoa(password));
+            let found = users.find(u => u.username.toLowerCase() === username && u.password === encodedPass);
             const errEl = document.getElementById('auth-error-login');
+            const submitBtn = e.target.querySelector('button[type="submit"]');
+            const origText = submitBtn.innerHTML;
+
+            if (!found && CLOUD_API_URL) {
+                try {
+                    submitBtn.disabled = true;
+                    submitBtn.innerHTML = 'Memeriksa akun di Cloud...';
+                    const res = await fetch(CLOUD_API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        body: JSON.stringify({ action: 'login', username, password: encodedPass })
+                    });
+                    const json = await res.json();
+                    if (json && json.ok && json.user) {
+                        found = {
+                            username: json.user.username,
+                            password: json.user.password,
+                            teacherName: json.user.teacherName,
+                            schoolName: json.user.schoolName,
+                            storageKey: `SKAY_GURU_USER_${json.user.username}`
+                        };
+                        users.push(found);
+                        saveUsers(users);
+                    }
+                } catch (err) {
+                    console.error('Cloud login check failed:', err);
+                } finally {
+                    submitBtn.disabled = false;
+                    submitBtn.innerHTML = origText;
+                    if (window.lucide) lucide.createIcons();
+                }
+            }
 
             if (!found) {
                 errEl.textContent = 'Username atau password salah. Silakan cek kembali.';
@@ -473,16 +511,22 @@
             localStorage.setItem(SESSION_KEY, found.username);
             enterAppAfterAuth();
             showToast(`Selamat datang kembali, ${found.teacherName}!`);
+            if (CLOUD_API_URL) {
+                pullFromCloud();
+            }
         }
 
-        function handleRegister(e) {
+        async function handleRegister(e) {
             e.preventDefault();
             const fd = new FormData(e.target);
             const teacherName = (fd.get('teacherName') || '').trim();
             const schoolName = (fd.get('schoolName') || '').trim();
             const username = (fd.get('username') || '').trim().toLowerCase().replace(/\s+/g, '');
             const password = fd.get('password') || '';
+            const encodedPass = btoa(password);
             const errEl = document.getElementById('auth-error-register');
+            const submitBtn = e.target.querySelector('button[type="submit"]');
+            const origText = submitBtn.innerHTML;
 
             const users = loadUsers();
             if (users.some(u => u.username.toLowerCase() === username)) {
@@ -492,9 +536,43 @@
             }
             errEl.classList.add('hidden');
 
+            if (CLOUD_API_URL) {
+                try {
+                    submitBtn.disabled = true;
+                    submitBtn.innerHTML = 'Mendaftarkan ke Cloud...';
+                    const res = await fetch(CLOUD_API_URL, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                        body: JSON.stringify({
+                            action: 'register',
+                            username,
+                            password: encodedPass,
+                            teacherName,
+                            schoolName
+                        })
+                    });
+                    const json = await res.json();
+                    if (!json || !json.ok) {
+                        errEl.textContent = json?.error || 'Gagal mendaftar ke Cloud.';
+                        errEl.classList.remove('hidden');
+                        submitBtn.disabled = false;
+                        submitBtn.innerHTML = origText;
+                        if (window.lucide) lucide.createIcons();
+                        return;
+                    }
+                } catch (err) {
+                    console.error('Cloud register error:', err);
+                    showToast('Koneksi offline, akun disimpan lokal sementara.', 'info');
+                } finally {
+                    submitBtn.disabled = false;
+                    submitBtn.innerHTML = origText;
+                    if (window.lucide) lucide.createIcons();
+                }
+            }
+
             const newUser = {
                 username,
-                password: btoa(password),
+                password: encodedPass,
                 teacherName,
                 schoolName,
                 storageKey: `SKAY_GURU_USER_${username}`
