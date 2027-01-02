@@ -2650,8 +2650,8 @@
                                     <button onclick="deleteSchedule('${sc.id}')" class="text-slate-400 hover:text-rose-600 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
                                 </div>
                                 <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-                                    <button type="button" onclick="downloadScheduleICS('${sc.id}')" class="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold flex items-center justify-center gap-1 transition">
-                                        <i data-lucide="bell-plus" class="w-3.5 h-3.5"></i> Pasang di Kalender HP
+                                    <button type="button" onclick="sendScheduleToCalendarById('${sc.id}')" class="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold flex items-center justify-center gap-1 transition">
+                                        <i data-lucide="calendar-check-2" class="w-3.5 h-3.5"></i> Kirim ke Google Calendar
                                     </button>
                                     <button type="button" onclick="jumpToAbsensi('${sc.kelas}','${sc.subject}')" class="py-1.5 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold transition">
                                         Absen
@@ -2685,6 +2685,7 @@
         async function syncScheduleToGoogleCalendar(sc) {
             if (!CLOUD_API_URL || !sc) return;
             try {
+                showToast(`Mengirim jadwal ${sc.kelas} ke Google Calendar...`, 'info');
                 const res = await fetch(CLOUD_API_URL, {
                     method: 'POST',
                     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
@@ -2698,10 +2699,19 @@
                 const json = await res.json();
                 if (json && json.ok) {
                     showToast(`Otomatis masuk Google Calendar (alarm ${reminderSettings.minutesBefore || 30} mnt sebelumnya) 📅`);
+                } else {
+                    showToast('Gagal kirim ke Google Calendar: ' + (json?.error || 'Periksa izin Calendar di Apps Script'), 'error');
                 }
             } catch (err) {
                 console.error('Google Calendar sync error:', err);
+                showToast('Gagal terhubung ke Google Calendar.', 'error');
             }
+        }
+
+        function sendScheduleToCalendarById(scheduleId) {
+            const sc = db.schedules.find(item => item.id === scheduleId);
+            if (!sc) return;
+            syncScheduleToGoogleCalendar(sc);
         }
         function deleteSchedule(id) {
             db.schedules = db.schedules.filter(sc => sc.id !== id);
