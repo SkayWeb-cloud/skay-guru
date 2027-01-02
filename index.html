@@ -2346,12 +2346,262 @@
         /* =========================================================
            8. JADWAL MENGAJAR
            ========================================================= */
+        let reminderSettings = {
+            enabled: false,
+            minutesBefore: 30,
+            snoozeMinutes: 5,
+            soundEnabled: true
+        };
+        let triggeredReminders = {};
+        let snoozeQueue = {};
+        let reminderInterval = null;
+
+        function loadReminderSettings() {
+            try {
+                const raw = localStorage.getItem('SKAY_GURU_REMINDER_SETTINGS');
+                if (raw) {
+                    reminderSettings = { ...reminderSettings, ...JSON.parse(raw) };
+                }
+            } catch (e) { console.error(e); }
+        }
+
+        function saveReminderSettings() {
+            try {
+                localStorage.setItem('SKAY_GURU_REMINDER_SETTINGS', JSON.stringify(reminderSettings));
+            } catch (e) { console.error(e); }
+        }
+
+        function playReminderSound() {
+            if (!reminderSettings.soundEnabled) return;
+            try {
+                const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                if (!AudioCtx) return;
+                const ctx = new AudioCtx();
+                const osc = ctx.createOscillator();
+                const gain = ctx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(587.33, ctx.currentTime);
+                osc.frequency.setValueAtTime(880, ctx.currentTime + 0.18);
+                gain.gain.setValueAtTime(0.001, ctx.currentTime);
+                gain.gain.exponentialRampToValueAtTime(0.25, ctx.currentTime + 0.05);
+                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.55);
+                osc.connect(gain);
+                gain.connect(ctx.destination);
+                osc.start();
+                osc.stop(ctx.currentTime + 0.6);
+            } catch (e) { console.error('Audio play failed:', e); }
+        }
+
+        async function toggleReminderNotifications() {
+            if (!reminderSettings.enabled) {
+                if ('Notification' in window && Notification.permission === 'default') {
+                    await Notification.requestPermission();
+                }
+                reminderSettings.enabled = true;
+                saveReminderSettings();
+                startReminderChecker();
+                showToast(`Pengingat aktif! Bunyi ${reminderSettings.minutesBefore} menit sebelum jadwal.`);
+            } else {
+                reminderSettings.enabled = false;
+                saveReminderSettings();
+                showToast('Pengingat jadwal dinonaktifkan.', 'info');
+            }
+            if (activeTab === 'jadwal') renderJadwal();
+        }
+
+        function updateReminderConfig(key, val) {
+            reminderSettings[key] = (key === 'soundEnabled') ? Boolean(val) : Number(val);
+            saveReminderSettings();
+            showToast('Pengaturan waktu pengingat disimpan.');
+        }
+
+        function parseStartTimeMinutes(timeRange) {
+            if (!timeRange) return null;
+            const match = String(timeRange).match(/(\d{1,2})[:.](\d{2})/);
+            if (!match) return null;
+            return (Number(match[1]) * 60) + Number(match[2]);
+        }
+
+        function triggerScheduleNotification(sc, isSnooze = false) {
+            playReminderSound();
+            const title = isSnooze ? `⏰ Pengingat Tunda: ${sc.kelas}` : `🔔 Jadwal Mengajar Sebentar Lagi`;
+            const body = `${sc.subject} di kelas ${sc.kelas} (${sc.room}) pukul ${sc.time}.`;
+
+            if ('Notification' in window && Notification.permission === 'granted') {
+                try {
+                    new Notification(title, { body });
+                } catch (e) { console.error(e); }
+            }
+
+            openModal(title, `
+                <div class="space-y-4 text-xs">
+                    <div class="p-4 rounded-xl bg-emerald-50 border border-emerald-200 space-y-1">
+                        <div class="flex items-center gap-2">
+                            <span class="px-2 py-0.5 rounded bg-brand-600 text-white text-[10px] font-bold">${sc.subject}</span>
+                            <span class="text-sm font-extrabold text-slate-900">${sc.kelas}</span>
+                        </div>
+                        <p class="text-slate-700 font-semibold">${sc.day} • ${sc.time}</p>
+                        <p class="text-slate-500">Lokasi: <strong>${sc.room}</strong></p>
+                    </div>
+                    <p class="text-slate-600">Pilih <strong>Tunda</strong> jika ingin diingatkan kembali <strong>${reminderSettings.snoozeMinutes} menit</strong> lagi, atau langsung buka halaman Absensi.</p>
+                    <div class="flex flex-wrap justify-end gap-2">
+                        <button type="button" onclick="snoozeSchedule('${sc.id}')" class="px-4 py-2 rounded-xl bg-amber-100 hover:bg-amber-200 text-amber-800 font-bold transition">
+                            Tunda ${reminderSettings.snoozeMinutes} Menit
+                        </button>
+                        <button type="button" onclick="closeModal();jumpToAbsensi('${sc.kelas}','${sc.subject}')" class="px-4 py-2 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold transition">
+                            Mulai Absen
+                        </button>
+                    </div>
+                </div>
+            `);
+        }
+
+        function snoozeSchedule(scheduleId) {
+            snoozeQueue[scheduleId] = Date.now() + (reminderSettings.snoozeMinutes * 60 * 1000);
+            closeModal();
+            showToast(`Pengingat ditunda ${reminderSettings.snoozeMinutes} menit lagi.`, 'info');
+        }
+
+        function testScheduleReminder() {
+            const sample = db.schedules[0] || { id: 'TEST', day: DAYS_ID[new Date().getDay()], time: '07:30 - 09:00', subject: SUBJECTS[0] || 'MAPEL', kelas: CLASSES[0] || 'KELAS', room: 'LAB 1' };
+            triggerScheduleNotification(sample, false);
+        }
+
+        function checkSchedulesForReminder() {
+            if (!reminderSettings.enabled || !db || !Array.isArray(db.schedules)) return;
+            const now = new Date();
+            const todayName = DAYS_ID[now.getDay()];
+            const nowMs = now.getTime();
+            const nowMinutes = now.getHours() * 60 + now.getMinutes();
+
+            db.schedules.forEach(sc => {
+                // Cek antrian tunda (snooze)
+                if (snoozeQueue[sc.id] && nowMs >= snoozeQueue[sc.id]) {
+                    delete snoozeQueue[sc.id];
+                    triggerScheduleNotification(sc, true);
+                    return;
+                }
+                if (sc.day !== todayName) return;
+                const startMin = parseStartTimeMinutes(sc.time);
+                if (startMin === null) return;
+                const diff = startMin - nowMinutes;
+                const trigKey = `${TODAY_ISO}_${sc.id}_${reminderSettings.minutesBefore}`;
+                if (diff <= reminderSettings.minutesBefore && diff >= 0 && !triggeredReminders[trigKey]) {
+                    triggeredReminders[trigKey] = true;
+                    triggerScheduleNotification(sc, false);
+                }
+            });
+        }
+
+        function startReminderChecker() {
+            if (reminderInterval) clearInterval(reminderInterval);
+            reminderInterval = setInterval(checkSchedulesForReminder, 30000);
+        }
+
+        function downloadScheduleICS(scheduleId) {
+            const sc = db.schedules.find(item => item.id === scheduleId);
+            if (!sc) return;
+            const dayMap = { Minggu: 0, Senin: 1, Selasa: 2, Rabu: 3, Kamis: 4, Jumat: 5, Sabtu: 6 };
+            const targetDay = dayMap[sc.day] ?? 1;
+            const now = new Date();
+            const startDate = new Date(now);
+            const diffDays = (targetDay - now.getDay() + 7) % 7;
+            startDate.setDate(now.getDate() + diffDays);
+
+            const startMin = parseStartTimeMinutes(sc.time) ?? (7 * 60 + 30);
+            const endMin = startMin + 90;
+            const fmt = (d, mins) => {
+                const copy = new Date(d);
+                copy.setHours(Math.floor(mins / 60), mins % 60, 0, 0);
+                return copy.toISOString().replace(/[-:]/g, '').split('.')[0] + 'Z';
+            };
+
+            const icsContent = [
+                'BEGIN:VCALENDAR',
+                'VERSION:2.0',
+                'PRODID:-//SKAY GURU//Jadwal Mengajar//ID',
+                'BEGIN:VEVENT',
+                `SUMMARY:Mengajar ${sc.subject} - ${sc.kelas}`,
+                `LOCATION:${sc.room}`,
+                `DESCRIPTION:Jadwal mengajar ${sc.subject} kelas ${sc.kelas} (${sc.time})`,
+                `DTSTART:${fmt(startDate, startMin)}`,
+                `DTEND:${fmt(startDate, endMin)}`,
+                'RRULE:FREQ=WEEKLY',
+                'BEGIN:VALARM',
+                `TRIGGER:-PT${reminderSettings.minutesBefore}M`,
+                'ACTION:DISPLAY',
+                `DESCRIPTION:Pengingat Mengajar ${sc.subject} - ${sc.kelas}`,
+                'END:VALARM',
+                'END:VEVENT',
+                'END:VCALENDAR'
+            ].join('\r\n');
+
+            const blob = new Blob([icsContent], { type: 'text/calendar;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `Jadwal_${sc.subject}_${sc.kelas.replace(/\s+/g, '_')}.ics`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast(`File kalender HP diunduh (pengingat ${reminderSettings.minutesBefore} menit sebelumnya).`);
+        }
+
         function renderJadwal() {
             const list = db.schedules.filter(sc =>
                 (globalSubject === 'ALL' || sc.subject === globalSubject) &&
                 (globalClass === 'ALL' || sc.kelas === globalClass)
             );
             document.getElementById('tab-jadwal').innerHTML = `
+                <!-- Panel Pengaturan Notifikasi & Alarm Jadwal -->
+                <div class="bg-gradient-to-r from-emerald-50 via-teal-50/70 to-white rounded-2xl border border-emerald-200/80 p-4 shadow-xs space-y-3">
+                    <div class="flex flex-wrap items-center justify-between gap-3">
+                        <div class="flex items-center gap-2.5">
+                            <div class="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+                                <i data-lucide="bell-ring" class="w-4 h-4"></i>
+                            </div>
+                            <div>
+                                <h3 class="text-sm font-bold text-slate-900">Pengingat & Alarm Jadwal Mengajar</h3>
+                                <p class="text-[11px] text-slate-600">Atur waktu pengingat sebelum jam masuk dan waktu tunda (snooze) jika lupa.</p>
+                            </div>
+                        </div>
+                        <div class="flex flex-wrap items-center gap-2">
+                            <button type="button" onclick="testScheduleReminder()" class="px-3 py-2 rounded-xl bg-white border border-slate-200 hover:border-emerald-500 text-slate-700 text-xs font-semibold transition">
+                                Tes Bunyi & Pop-up
+                            </button>
+                            <button type="button" onclick="toggleReminderNotifications()" class="px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition ${reminderSettings.enabled ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-900 hover:bg-slate-800 text-white'}">
+                                ${reminderSettings.enabled ? 'Notifikasi Aktif ✓' : 'Aktifkan Notifikasi'}
+                            </button>
+                        </div>
+                    </div>
+                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-emerald-200/60 text-xs">
+                        <div>
+                            <label class="block font-semibold text-slate-600 mb-1">Ingatkan Sebelum Jadwal</label>
+                            <select onchange="updateReminderConfig('minutesBefore', this.value)" class="w-full px-3 py-2 border border-emerald-200 rounded-xl bg-white font-semibold">
+                                <option value="5" ${reminderSettings.minutesBefore === 5 ? 'selected' : ''}>5 menit sebelumnya</option>
+                                <option value="10" ${reminderSettings.minutesBefore === 10 ? 'selected' : ''}>10 menit sebelumnya</option>
+                                <option value="15" ${reminderSettings.minutesBefore === 15 ? 'selected' : ''}>15 menit sebelumnya</option>
+                                <option value="30" ${reminderSettings.minutesBefore === 30 ? 'selected' : ''}>30 menit sebelumnya</option>
+                                <option value="45" ${reminderSettings.minutesBefore === 45 ? 'selected' : ''}>45 menit sebelumnya</option>
+                                <option value="60" ${reminderSettings.minutesBefore === 60 ? 'selected' : ''}>1 jam (60 menit) sebelumnya</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label class="block font-semibold text-slate-600 mb-1">Waktu Tunda (Snooze) Jika Lupa</label>
+                            <select onchange="updateReminderConfig('snoozeMinutes', this.value)" class="w-full px-3 py-2 border border-emerald-200 rounded-xl bg-white font-semibold">
+                                <option value="5" ${reminderSettings.snoozeMinutes === 5 ? 'selected' : ''}>Tunda 5 menit</option>
+                                <option value="10" ${reminderSettings.snoozeMinutes === 10 ? 'selected' : ''}>Tunda 10 menit</option>
+                                <option value="15" ${reminderSettings.snoozeMinutes === 15 ? 'selected' : ''}>Tunda 15 menit</option>
+                            </select>
+                        </div>
+                        <div class="flex items-end">
+                            <label class="w-full px-3 py-2 rounded-xl bg-white border border-emerald-200 flex items-center justify-between cursor-pointer">
+                                <span class="font-semibold text-slate-700">Suara Alarm</span>
+                                <input type="checkbox" ${reminderSettings.soundEnabled ? 'checked' : ''} onchange="updateReminderConfig('soundEnabled', this.checked)" class="w-4 h-4 accent-emerald-600">
+                            </label>
+                        </div>
+                    </div>
+                </div>
+
                 <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
                     <form onsubmit="addSchedule(event)" class="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-3 h-fit">
                         <h3 class="text-sm font-bold text-slate-900 mb-1 flex items-center gap-2"><i data-lucide="calendar-plus" class="w-4 h-4 text-brand-600"></i> Tambah Jadwal</h3>
@@ -2387,16 +2637,26 @@
                     </form>
                     <div class="lg:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-3 h-fit">
                         ${list.map(sc => `
-                            <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex items-start justify-between gap-2">
-                                <div>
-                                    <div class="flex items-center gap-1.5 mb-1">
-                                        <span class="px-2 py-0.5 rounded bg-brand-600 text-white text-[10px] font-bold">${sc.subject}</span>
-                                        <span class="text-xs font-bold text-slate-800">${sc.kelas}</span>
+                            <div class="bg-white rounded-2xl border border-slate-200 p-4 shadow-xs flex flex-col justify-between gap-3">
+                                <div class="flex items-start justify-between gap-2">
+                                    <div>
+                                        <div class="flex items-center gap-1.5 mb-1">
+                                            <span class="px-2 py-0.5 rounded bg-brand-600 text-white text-[10px] font-bold">${sc.subject}</span>
+                                            <span class="text-xs font-bold text-slate-800">${sc.kelas}</span>
+                                        </div>
+                                        <p class="text-xs font-semibold text-slate-700">${sc.day} • ${sc.time}</p>
+                                        <p class="text-[11px] text-slate-500 mt-0.5">Lokasi: ${sc.room}</p>
                                     </div>
-                                    <p class="text-xs font-semibold text-slate-700">${sc.day} • ${sc.time}</p>
-                                    <p class="text-[11px] text-slate-500 mt-0.5">Lokasi: ${sc.room}</p>
+                                    <button onclick="deleteSchedule('${sc.id}')" class="text-slate-400 hover:text-rose-600 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
                                 </div>
-                                <button onclick="deleteSchedule('${sc.id}')" class="text-slate-400 hover:text-rose-600 p-1"><i data-lucide="trash-2" class="w-4 h-4"></i></button>
+                                <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
+                                    <button type="button" onclick="downloadScheduleICS('${sc.id}')" class="flex-1 py-1.5 px-2.5 rounded-lg bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-[11px] font-semibold flex items-center justify-center gap-1 transition">
+                                        <i data-lucide="bell-plus" class="w-3.5 h-3.5"></i> Pasang di Kalender HP
+                                    </button>
+                                    <button type="button" onclick="jumpToAbsensi('${sc.kelas}','${sc.subject}')" class="py-1.5 px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold transition">
+                                        Absen
+                                    </button>
+                                </div>
                             </div>
                         `).join('')}
                     </div>
@@ -2407,10 +2667,41 @@
         function addSchedule(e) {
             e.preventDefault();
             const fd = new FormData(e.target);
-            db.schedules.push({ id: 'SC' + Date.now(), day: fd.get('day'), time: fd.get('time'), subject: fd.get('subject'), kelas: fd.get('kelas'), room: fd.get('room') });
+            const newSc = {
+                id: 'SC' + Date.now(),
+                day: fd.get('day'),
+                time: fd.get('time'),
+                subject: fd.get('subject'),
+                kelas: fd.get('kelas'),
+                room: fd.get('room')
+            };
+            db.schedules.push(newSc);
             saveData();
             showToast('Jadwal berhasil ditambahkan.');
             renderJadwal();
+            syncScheduleToGoogleCalendar(newSc);
+        }
+
+        async function syncScheduleToGoogleCalendar(sc) {
+            if (!CLOUD_API_URL || !sc) return;
+            try {
+                const res = await fetch(CLOUD_API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+                    body: JSON.stringify({
+                        action: 'sync_calendar',
+                        username: currentUser ? currentUser.username : 'guru',
+                        schedule: sc,
+                        minutesBefore: reminderSettings.minutesBefore || 30
+                    })
+                });
+                const json = await res.json();
+                if (json && json.ok) {
+                    showToast(`Otomatis masuk Google Calendar (alarm ${reminderSettings.minutesBefore || 30} mnt sebelumnya) 📅`);
+                }
+            } catch (err) {
+                console.error('Google Calendar sync error:', err);
+            }
         }
         function deleteSchedule(id) {
             db.schedules = db.schedules.filter(sc => sc.id !== id);
@@ -3625,6 +3916,8 @@
         }
 
         window.addEventListener('DOMContentLoaded', () => {
+            loadReminderSettings();
+            startReminderChecker();
             document.getElementById('current-date-label').textContent = formatDateID(TODAY_ISO);
             const users = loadUsers();
             const savedUsername = localStorage.getItem(SESSION_KEY);
